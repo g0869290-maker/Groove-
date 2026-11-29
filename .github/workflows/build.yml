@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -18,9 +18,11 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - uses: microsoft/setup-msbuild@v2
+
       - name: Publish Groove
         working-directory: Groove
-        run: dotnet publish Groove.csproj -c Release -r win-x64 -p:Platform=x64 -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true --self-contained true -o publish
+        run: msbuild Groove.csproj /restore /t:Publish /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:SelfContained=true /p:WindowsPackageType=None /p:WindowsAppSDKSelfContained=true /p:PublishDir=publish\
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
