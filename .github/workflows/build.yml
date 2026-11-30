@@ -89,8 +89,15 @@ jobs:
             throw 'UCRT64 objdump.exe is missing. The binutils package did not install correctly.'
           }
           $env:PATH = "$bin;$env:PATH"
-          & $objdump --version | Select-Object -First 1
-          if ($LASTEXITCODE -ne 0) { throw 'objdump failed its version check.' }
+          # Capture the command output directly. Do not pipe the native process
+          # through Select-Object: PowerShell can leave LASTEXITCODE stale when
+          # a native command is used in a pipeline.
+          $versionOutput = @(& $objdump --version 2>&1)
+          $versionText = $versionOutput -join "`n"
+          Write-Host $versionText
+          if ($versionText -notmatch '(?im)^GNU objdump(?:\s|$)') {
+            throw "objdump did not return a recognizable GNU Binutils version. Output: $versionText"
+          }
           "MSYS2_BIN=$bin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Download libmpv and collect only required runtime DLLs
