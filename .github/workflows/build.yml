@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       archive_path:
-        description: 'Optional source ZIP path (any filename). Leave blank for one root ZIP.'
+        description: 'Optional source ZIP path (any filename). Leave blank to use every root ZIP.'
         required: false
         type: string
 
@@ -32,7 +32,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Locate and extract source ZIP
+      - name: Locate and extract source ZIP(s)
         id: source
         env:
           REQUESTED_ARCHIVE: ${{ inputs.archive_path }}
@@ -41,8 +41,8 @@ jobs:
           $repo = (Get-Location).Path
           $src = Join-Path $repo 'source-unpacked'
           New-Item -ItemType Directory -Path $src -Force | Out-Null
-          $zip = $null
 
+          $zips = @()
           if (-not [string]::IsNullOrWhiteSpace($env:REQUESTED_ARCHIVE)) {
             $candidate = Join-Path $repo $env:REQUESTED_ARCHIVE
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
@@ -51,23 +51,19 @@ jobs:
             if ([IO.Path]::GetExtension($candidate) -ne '.zip') {
               throw 'archive_path must be a .zip file.'
             }
-            $zip = Get-Item -LiteralPath $candidate
+            $zips = @(Get-Item -LiteralPath $candidate)
           } else {
             $zips = @(Get-ChildItem -LiteralPath $repo -File -Filter '*.zip')
-            if ($zips.Count -gt 1) {
-              throw ('Multiple root ZIPs found; set archive_path: ' + (($zips | ForEach-Object Name) -join ', '))
-            }
-            if ($zips.Count -eq 1) {
-              $zip = $zips[0]
-            }
           }
 
-          if ($zip) {
-            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $src -Force
-            $searchRoot = $src
-          } else {
-            $searchRoot = $repo
+          # Extract every ZIP into its own folder, so a second ZIP (for example screenshots)
+          # cannot stop the build. Exactly one Groove.csproj must be found across all of them.
+          foreach ($zip in $zips) {
+            $dest = Join-Path $src ([IO.Path]::GetFileNameWithoutExtension($zip.Name))
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dest -Force
           }
+
+          $searchRoot = if ($zips.Count -gt 0) { $src } else { $repo }
 
           $projects = @(Get-ChildItem -LiteralPath $searchRoot -Filter 'Groove.csproj' -File -Recurse | Where-Object {
             $_.FullName -notmatch '[\\](bin|obj|publish)[\\]'
@@ -172,6 +168,7 @@ jobs:
           $mingw = $env:MSYS2_BIN
           $searchDirs = @($mpv.Directory.FullName, $extract, $mingw) | Select-Object -Unique
 
+          # Windows system DLLs that are always present on Windows 10/11 and are not bundled.
           $systemDlls = @(
             'kernel32.dll','kernelbase.dll','user32.dll','gdi32.dll',
             'gdi32full.dll','advapi32.dll','shell32.dll','ole32.dll',
@@ -237,7 +234,8 @@ jobs:
               if ($found) {
                 $queue.Enqueue($found)
               } else {
-                Write-Warning "Unresolved DLL dependency: $depName"
+                # An unresolved import would only appear at runtime on the user's PC. Fail here instead.
+                throw "Unresolved native dependency '$depName' required by $($current.Name). Add it to the bundle or to the system list with evidence."
               }
             }
           }
@@ -386,8 +384,41 @@ jobs:
             throw 'Single-file publish did not produce Groove.exe.'
           }
 
+          # The csproj copies NativeRuntime\*.dll as content. If that wildcard matched nothing,
+          # MSBuild stays silent, so verify the published folder explicitly.
+          $publishedMpv = Join-Path $publish 'NativeRuntime\libmpv-2.dll'
+          if (-not (Test-Path -LiteralPath $publishedMpv -PathType Leaf)) {
+            throw 'libmpv-2.dll is missing from the published NativeRuntime folder.'
+          }
+
           $bytes = (Get-ChildItem $publish -File -Recurse | Measure-Object Length -Sum).Sum
           Write-Host ("Offline app size: {0:N2} MB" -f ($bytes / 1MB))
+
+      - name: Startup self-test of the published app
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publish = Join-Path $env:PROJECT_DIR 'publish'
+          $exe = Join-Path $publish 'Groove.exe'
+          $result = Join-Path $publish 'selftest.txt'
+
+          if (Test-Path $result) { Remove-Item $result -Force }
+
+          # Runs the shipped EXE (single-file bundle plus NativeRuntime) headless.
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -WorkingDirectory $publish -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            $p.Kill()
+            throw 'Groove --self-test did not finish within 120 seconds.'
+          }
+
+          if (Test-Path $result) { Get-Content $result | Write-Host }
+
+          if ($p.ExitCode -ne 0) {
+            throw "Groove --self-test failed with exit code $($p.ExitCode)."
+          }
+
+          if (-not (Test-Path $result) -or -not ((Get-Content $result -Raw) -match '^PASS')) {
+            throw 'Groove --self-test exited 0 but did not write a PASS result.'
+          }
 
       - name: Build offline installer
         run: |
