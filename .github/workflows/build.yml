@@ -65,12 +65,33 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Install minimal MinGW runtime and dependency inspector
+      - name: Install UCRT64 binutils dependency inspector
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
-          install: mingw-w64-x86_64-gcc-libs mingw-w64-x86_64-binutils
+          install: >-
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Verify objdump installation
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:MSYS2_LOCATION)) { throw 'MSYS2 setup did not report its install directory.' }
+          $bin = Join-Path $env:MSYS2_LOCATION 'ucrt64\bin'
+          $objdump = Join-Path $bin 'objdump.exe'
+          if (-not (Test-Path -LiteralPath $objdump -PathType Leaf)) {
+            Write-Host "MSYS2 root: $env:MSYS2_LOCATION"
+            Write-Host "Expected objdump: $objdump"
+            Get-ChildItem -LiteralPath $env:MSYS2_LOCATION -Filter 'objdump.exe' -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object FullName
+            throw 'UCRT64 objdump.exe is missing. The binutils package did not install correctly.'
+          }
+          $env:PATH = "$bin;$env:PATH"
+          & $objdump --version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw 'objdump failed its version check.' }
+          "MSYS2_BIN=$bin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Download libmpv and collect only required runtime DLLs
         run: |
@@ -90,9 +111,9 @@ jobs:
 
           # Resolve the PE import dependency closure rather than copying every DLL
           # shipped in the development archive (which includes unused tools/codecs).
-          $objdump = 'C:\msys64\mingw64\bin\objdump.exe'
-          if (-not (Test-Path $objdump)) { throw 'MinGW objdump was not installed.' }
-          $mingw = 'C:\msys64\mingw64\bin'
+          $objdump = Join-Path $env:MSYS2_BIN 'objdump.exe'
+          if (-not (Test-Path -LiteralPath $objdump -PathType Leaf)) { throw "objdump missing at $objdump; inspect the UCRT64 setup step." }
+          $mingw = $env:MSYS2_BIN
           $searchDirs = @($mpv.Directory.FullName, $extract, $mingw) | Select-Object -Unique
           $systemDlls = @('kernel32.dll','kernelbase.dll','user32.dll','gdi32.dll','gdi32full.dll','advapi32.dll','shell32.dll','ole32.dll','oleaut32.dll','uuid.dll','comdlg32.dll','winmm.dll','version.dll','setupapi.dll','shlwapi.dll','bcrypt.dll','crypt32.dll','ws2_32.dll','iphlpapi.dll','dnsapi.dll','secur32.dll','ntdll.dll','rpcrt4.dll','imm32.dll','combase.dll','cfgmgr32.dll','dwmapi.dll','uxtheme.dll','wintrust.dll','normaliz.dll','msvcrt.dll','psapi.dll','powrprof.dll','userenv.dll','wtsapi32.dll','dbghelp.dll')
           $queue = [System.Collections.Generic.Queue[System.IO.FileInfo]]::new()
