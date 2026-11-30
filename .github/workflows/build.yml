@@ -2,57 +2,259 @@ name: Build Groove
 
 on:
   push:
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.txt'
+      - 'Screenshots/**'
   workflow_dispatch:
+    inputs:
+      archive_path:
+        description: 'Optional ZIP path in the repository (any filename). Leave blank to auto-detect the only root-level ZIP.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: groove-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+
     steps:
-      - name: Get the code
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Unzip the project archive
-        shell: pwsh
+      - name: Locate and extract source ZIP
+        id: source
+        env:
+          REQUESTED_ARCHIVE: ${{ inputs.archive_path }}
         run: |
-          $zip = Get-ChildItem -Path . -Filter *.zip -File | Select-Object -First 1
-          if (-not $zip) { throw "No .zip file found in the repository root." }
-          Write-Host "Unzipping $($zip.Name)"
-          Expand-Archive -Path $zip.FullName -DestinationPath ./src -Force
-          $proj = Get-ChildItem -Path ./src -Filter *.csproj -Recurse | Select-Object -First 1
-          if (-not $proj) { throw "No .csproj file found inside the zip." }
-          Write-Host "Project folder: $($proj.DirectoryName)"
-          "PROJECT_DIR=$($proj.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Location).Path
+          $src = Join-Path $repo 'source-unpacked'
+          New-Item -ItemType Directory -Path $src -Force | Out-Null
+
+          $zip = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:REQUESTED_ARCHIVE)) {
+            $candidate = Join-Path $repo $env:REQUESTED_ARCHIVE
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+              throw "The requested ZIP was not found: $($env:REQUESTED_ARCHIVE)"
+            }
+            if ([IO.Path]::GetExtension($candidate) -ne '.zip') {
+              throw 'archive_path must point to a .zip file.'
+            }
+            $zip = Get-Item -LiteralPath $candidate
+          }
+          else {
+            $zips = @(Get-ChildItem -LiteralPath $repo -File -Filter '*.zip')
+            if ($zips.Count -gt 1) {
+              $names = ($zips | ForEach-Object { $_.Name }) -join ', '
+              throw "Found multiple root ZIP files. Set archive_path to choose one: $names"
+            }
+            if ($zips.Count -eq 1) { $zip = $zips[0] }
+          }
+
+          if ($zip) {
+            Write-Host "Using source archive: $($zip.Name)"
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $src -Force
+            $searchRoot = $src
+          }
+          else {
+            # Also support a repository containing the extracted Groove project.
+            Write-Host 'No root ZIP found; looking for an extracted Groove project.'
+            $searchRoot = $repo
+          }
+
+          $projects = @(Get-ChildItem -LiteralPath $searchRoot -Filter 'Groove.csproj' -File -Recurse | Where-Object { $_.FullName -notmatch '[\\](bin|obj|publish)[\\]' })
+          if ($projects.Count -ne 1) {
+            throw "Expected exactly one Groove.csproj in the ZIP; found $($projects.Count)."
+          }
+          $projectDir = $projects[0].Directory.FullName
+          $installerScript = Join-Path $projectDir 'Groove.iss'
+          if (-not (Test-Path -LiteralPath $installerScript)) {
+            throw "Groove.iss was not found beside Groove.csproj: $installerScript"
+          }
+
+          "PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($zip) { "SOURCE_ZIP=$($zip.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+          "project_dir=$projectDir" >> $env:GITHUB_OUTPUT
 
       - name: Set up .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Set up MSBuild
-        uses: microsoft/setup-msbuild@v2
+      - name: Install MSYS2 MinGW runtime
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc-libs
 
-      - name: Publish Groove
-        shell: pwsh
+      - name: Publish self-contained Windows x64 app
         run: |
+          $ErrorActionPreference = 'Stop'
           Set-Location $env:PROJECT_DIR
-          msbuild Groove.csproj /restore /t:Publish /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:SelfContained=true /p:WindowsPackageType=None /p:WindowsAppSDKSelfContained=true /p:PublishDir=publish
-          if ($LASTEXITCODE -ne 0) { throw "Publish failed" }
+          $publish = Join-Path $env:PROJECT_DIR 'publish'
+          if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
+
+          dotnet publish Groove.csproj `
+            --configuration Release `
+            --runtime win-x64 `
+            --self-contained true `
+            --output $publish `
+            -p:Platform=x64 `
+            -p:WindowsPackageType=None `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:PublishReadyToRun=false
+
+          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed.' }
+          if (-not (Test-Path (Join-Path $publish 'Groove.exe'))) {
+            throw 'Publish completed but Groove.exe is missing.'
+          }
+
+      - name: Download and bundle libmpv runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z'
+          $archive = Join-Path $env:RUNNER_TEMP 'mpv-dev.7z'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+
+          $expected = '273C079B11EA5575822F972756F4C9A71149A5C10130353ABEB8586738938452'
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "libmpv archive checksum mismatch: $actual" }
+
+          $extract = Join-Path $env:RUNNER_TEMP 'mpv-dev'
+          New-Item -ItemType Directory -Path $extract -Force | Out-Null
+          & 7z x $archive "-o$extract" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the libmpv archive.' }
+
+          $mpv = Get-ChildItem -LiteralPath $extract -Filter 'libmpv-2.dll' -File -Recurse | Select-Object -First 1
+          if (-not $mpv) { throw 'libmpv-2.dll was not found in the pinned archive.' }
+
+          # The pinned archive can place dependent DLLs in sibling folders.
+          # Copy its DLL runtime set (but not headers, import libraries or docs).
+          $publish = Join-Path $env:PROJECT_DIR 'publish'
+          $runtimeDlls = @(Get-ChildItem -LiteralPath $extract -Filter '*.dll' -File -Recurse)
+          foreach ($dll in $runtimeDlls) {
+            Copy-Item -LiteralPath $dll.FullName -Destination $publish -Force
+          }
+
+          $mingwBin = 'C:\msys64\mingw64\bin'
+          $mingwNames = @('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll')
+          foreach ($name in $mingwNames) {
+            $dependency = Join-Path $mingwBin $name
+            if (Test-Path -LiteralPath $dependency) {
+              Copy-Item -LiteralPath $dependency -Destination $publish -Force
+            }
+          }
+
+          if (-not (Test-Path (Join-Path $publish 'libmpv-2.dll'))) {
+            throw 'libmpv runtime copy failed.'
+          }
+          Write-Host "Bundled $($runtimeDlls.Count) DLLs from the libmpv runtime directory."
+
+      - name: Check application size budget
+        id: size
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publish = Join-Path $env:PROJECT_DIR 'publish'
+          $bytes = (Get-ChildItem -LiteralPath $publish -File -Recurse | Measure-Object -Property Length -Sum).Sum
+          $mb = [math]::Round($bytes / 1MB, 2)
+          Write-Host "Published app size: $mb MB (limit: 150 MB)"
+          "app_mb=$mb" >> $env:GITHUB_OUTPUT
+          if ($bytes -ge (150MB)) {
+            throw "Published app is $mb MB; it must be smaller than 150 MB."
+          }
+
+      - name: Smoke-test native libmpv loading
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publish = (Resolve-Path (Join-Path $env:PROJECT_DIR 'publish')).Path
+          Push-Location $publish
+          try {
+            Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class MpvSmokeTest {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern bool SetDllDirectory(string path);
+            [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+            public static extern IntPtr mpv_create();
+            [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+            public static extern int mpv_set_option_string(IntPtr ctx, string name, string value);
+            [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+            public static extern int mpv_initialize(IntPtr ctx);
+            [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+            public static extern void mpv_terminate_destroy(IntPtr ctx);
+          }
+          '@
+            if (-not [MpvSmokeTest]::SetDllDirectory($publish)) {
+              throw 'Could not set the native DLL search directory.'
+            }
+            $ctx = [MpvSmokeTest]::mpv_create()
+            if ($ctx -eq [IntPtr]::Zero) { throw 'mpv_create returned a null context.' }
+            try {
+              foreach ($option in @(@('vo','null'), @('ao','null'), @('idle','yes'), @('ytdl','no'))) {
+                $rc = [MpvSmokeTest]::mpv_set_option_string($ctx, $option[0], $option[1])
+                if ($rc -lt 0) { throw "libmpv rejected option $($option[0]) (error $rc)." }
+              }
+              $rc = [MpvSmokeTest]::mpv_initialize($ctx)
+              if ($rc -lt 0) { throw "mpv_initialize failed with error $rc." }
+              Write-Host 'libmpv loaded and initialized successfully.'
+            }
+            finally { [MpvSmokeTest]::mpv_terminate_destroy($ctx) }
+          }
+          finally { Pop-Location }
 
       - name: Install Inno Setup
-        shell: pwsh
         run: choco install innosetup -y --no-progress
 
       - name: Build installer
-        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           Set-Location $env:PROJECT_DIR
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found." }
-          & $iscc "Groove.iss"
-          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) { throw 'Inno Setup compiler was not found.' }
+          & $iscc 'Groove.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 
-      - name: Upload installer
+      - name: Enforce installer size budget
+        id: installer_size
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installerDir = Join-Path $env:PROJECT_DIR 'installer-output'
+          $installer = Get-ChildItem -LiteralPath $installerDir -Filter '*.exe' -File | Select-Object -First 1
+          if (-not $installer) { throw 'Installer EXE was not produced.' }
+          $mb = [math]::Round($installer.Length / 1MB, 2)
+          Write-Host "Installer size: $mb MB (limit: 100 MB)"
+          "installer_mb=$mb" >> $env:GITHUB_OUTPUT
+          if ($installer.Length -ge (100MB)) {
+            throw "Installer is $mb MB; it must be smaller than 100 MB."
+          }
+
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Groove-Setup
-          path: ${{ env.PROJECT_DIR }}/installer-output/*.exe
+          name: Groove-Setup-${{ github.run_number }}
+          path: ${{ steps.source.outputs.project_dir }}/installer-output/*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload portable app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Groove-Portable-${{ github.run_number }}
+          path: ${{ steps.source.outputs.project_dir }}/publish/**
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
