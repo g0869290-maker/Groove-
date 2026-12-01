@@ -347,9 +347,30 @@ jobs:
             throw 'Groove.exe was not generated.'
           }
 
-          if (-not (Test-Path (Join-Path $publish 'NativeRuntime\libmpv-2.dll'))) {
-            throw 'libmpv-2.dll missing from published output.'
+          # Explicitly stage all native runtime DLLs beside the published app.
+          $nativeSource = Join-Path $env:PROJECT_DIR 'NativeRuntime'
+          $mpvSource = Join-Path $nativeSource 'libmpv-2.dll'
+
+          if (-not (Test-Path -LiteralPath $mpvSource)) {
+            throw "libmpv-2.dll missing from source runtime: $mpvSource"
           }
+
+          $nativeDestination = Join-Path $publish 'NativeRuntime'
+
+          if (Test-Path -LiteralPath $nativeDestination) {
+            Remove-Item -LiteralPath $nativeDestination -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $nativeDestination -Force | Out-Null
+
+          Copy-Item -Path (Join-Path $nativeSource '*.dll') `
+            -Destination $nativeDestination -Force
+
+          if (-not (Test-Path -LiteralPath (Join-Path $nativeDestination 'libmpv-2.dll'))) {
+            throw 'libmpv-2.dll staging failed.'
+          }
+
+          Write-Host 'Native libmpv runtime successfully staged.'
 
           $bytes = (Get-ChildItem $publish -File -Recurse |
             Measure-Object Length -Sum).Sum
